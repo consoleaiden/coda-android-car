@@ -1,0 +1,283 @@
+name: Auto Build & Release (Multi-Platform)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "发布为 GitHub Release"
+        type: boolean
+        default: true
+      tag_name:
+        description: "自定义 Release Tag（留空自动生成 v<versionName>-<shortSha>）"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GRADLE_VERSION: "9.5.0"
+  ANDROID_PLATFORM: "android-36"
+  ANDROID_BUILD_TOOLS: "36.0.0"
+  APK_DIR: "CodaAndroid/app/build/outputs/apk/release"
+  AAB_DIR: "CodaAndroid/app/build/outputs/bundle/release"
+
+jobs:
+  build-and-release:
+    name: Build signed multi-ABI APKs & AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 36
+        run: |
+          yes | sdkmanager "platforms;${ANDROID_PLATFORM}" "build-tools;${ANDROID_BUILD_TOOLS}"
+
+      - name: Download Gradle 9.5.0
+        run: |
+          curl -L --fail --retry 3 --retry-delay 3 \
+            -o "${RUNNER_TEMP}/gradle.zip" \
+            "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+          unzip -q "${RUNNER_TEMP}/gradle.zip" -d "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/gradle-${GRADLE_VERSION}/bin" >> "${GITHUB_PATH}"
+          gradle --version
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('CodaAndroid/**/*.gradle.kts', 'CodaAndroid/gradle.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Resolve release signing material
+        id: signing
+        env:
+          SECRET_BASE64: ${{ secrets.CODA_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.CODA_KEYSTORE_PASSWORD }}
+          SECRET_ALIAS: ${{ secrets.CODA_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.CODA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS="${RUNNER_TEMP}/coda-release.jks"
+          FILE_KS=".github/signing/coda-release.jks"
+          FILE_PROPS=".github/signing/signing.properties"
+
+          if [ -n "${SECRET_BASE64:-}" ]; then
+            echo "${SECRET_BASE64}" | base64 -d > "${KS}"
+            SP="${SECRET_STORE_PASS:?缺少 Secret CODA_KEYSTORE_PASSWORD}"
+            KA="${SECRET_ALIAS:?缺少 Secret CODA_KEY_ALIAS}"
+            KP="${SECRET_KEY_PASS:-${SP}}"
+            echo "source=GitHub Secrets" >> "${GITHUB_OUTPUT}"
+          elif [ -f "${FILE_KS}" ] && [ -f "${FILE_PROPS}" ]; then
+            cp "${FILE_KS}" "${KS}"
+            set -a
+            # shellcheck disable=SC1090
+            . "${FILE_PROPS}"
+            set +a
+            SP="${KEYSTORE_PASSWORD:?signing.properties 缺少 KEYSTORE_PASSWORD}"
+            KA="${KEY_ALIAS:?signing.properties 缺少 KEY_ALIAS}"
+            KP="${KEY_PASSWORD:-${SP}}"
+            echo "source=repo .github/signing/" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::error::未找到签名数据：请配置 GitHub Secrets（推荐）或提交 .github/signing/coda-release.jks 与 signing.properties"
+            exit 1
+          fi
+
+          keytool -list -keystore "${KS}" -storetype PKCS12 -storepass "${SP}" >/dev/null
+          CERT_SHA="$(keytool -list -v -keystore "${KS}" -storetype PKCS12 -storepass "${SP}" | grep -i 'SHA256:' | head -1 | awk '{print $NF}')"
+          echo "CODA_KEYSTORE_FILE=${KS}" >> "${GITHUB_ENV}"
+          echo "CODA_STORE_PASSWORD=${SP}" >> "${GITHUB_ENV}"
+          echo "CODA_KEY_ALIAS=${KA}" >> "${GITHUB_ENV}"
+          echo "CODA_KEY_PASSWORD=${KP}" >> "${GITHUB_ENV}"
+          echo "CODA_CERT_SHA256=${CERT_SHA}" >> "${GITHUB_ENV}"
+          echo "签名来源: $(cat "${GITHUB_OUTPUT}"), alias=${KA}, SHA256=${CERT_SHA}"
+
+      - name: Read version and compute release tag
+        id: ver
+        run: |
+          set -euo pipefail
+          VN="$(grep -E 'versionName[[:space:]]*=' CodaAndroid/app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          VC="$(grep -E 'versionCode[[:space:]]*=' CodaAndroid/app/build.gradle.kts | head -1 | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/')"
+          if [ -z "${VN}" ] || [ -z "${VC}" ]; then
+            echo "::error::无法从 CodaAndroid/app/build.gradle.kts 解析 versionName / versionCode"
+            exit 1
+          fi
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          CUSTOM_TAG="${{ inputs.tag_name }}"
+          TAG="${CUSTOM_TAG:-v${VN}-${SHORT_SHA}}"
+          echo "version_name=${VN}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${VC}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Version: ${VN} (${VC}), Tag: ${TAG}"
+
+      - name: Inject signing config (CI only, never committed)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("CodaAndroid/app/build.gradle.kts")
+          s = p.read_text(encoding="utf-8")
+          anchor = "    buildTypes {"
+          assert anchor in s, "buildTypes anchor not found"
+          signing_block = "\n".join([
+              '    signingConfigs {',
+              '        create("release") {',
+              '            storeFile = file(System.getenv("CODA_KEYSTORE_FILE"))',
+              '            storePassword = System.getenv("CODA_STORE_PASSWORD")',
+              '            keyAlias = System.getenv("CODA_KEY_ALIAS")',
+              '            keyPassword = System.getenv("CODA_KEY_PASSWORD")',
+              '        }',
+              '    }',
+              '',
+              '',
+          ])
+          if "signingConfigs {" not in s:
+              s = s.replace(anchor, signing_block + anchor, 1)
+          release_anchor = "        release {\n            isMinifyEnabled = false"
+          if 'signingConfig = signingConfigs.getByName("release")' not in s:
+              assert release_anchor in s, "release buildType anchor not found"
+              s = s.replace(
+                  release_anchor,
+                  '        release {\n            signingConfig = signingConfigs.getByName("release")\n            isMinifyEnabled = false',
+                  1,
+              )
+          p.write_text(s, encoding="utf-8")
+          print("signing config injected")
+          PY
+          grep -n "signingConfig" CodaAndroid/app/build.gradle.kts
+
+      - name: Build universal signed APK and signed AAB
+        run: |
+          gradle -p CodaAndroid :app:assembleRelease :app:bundleRelease \
+            --console=plain --no-daemon
+
+      - name: Collect universal artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release-out
+          VN="${{ steps.ver.outputs.version_name }}"
+          cp "${APK_DIR}/app-release.apk" "release-out/Coda-Android-v${VN}-universal-signed.apk"
+          cp "${AAB_DIR}/app-release.aab" "release-out/Coda-Android-v${VN}-signed.aab"
+          ls -lh release-out/
+
+      - name: Inject ABI splits (CI only) and build multi-ABI APKs
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("CodaAndroid/app/build.gradle.kts")
+          s = p.read_text(encoding="utf-8")
+          anchor = "    compileOptions {"
+          assert anchor in s, "compileOptions anchor not found"
+          splits_block = "\n".join([
+              '    splits {',
+              '        abi {',
+              '            isEnable = true',
+              '            reset()',
+              '            include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")',
+              '            isUniversalApk = true',
+              '        }',
+              '    }',
+              '',
+              '',
+          ])
+          if "splits {" not in s:
+              s = s.replace(anchor, splits_block + anchor, 1)
+          p.write_text(s, encoding="utf-8")
+          print("abi splits injected")
+          PY
+          rm -f "${APK_DIR}"/*.apk
+          gradle -p CodaAndroid :app:assembleRelease --console=plain --no-daemon
+          VN="${{ steps.ver.outputs.version_name }}"
+          for f in "${APK_DIR}"/app-*-release.apk; do
+            [ -f "${f}" ] || continue
+            base="$(basename "${f}")"
+            case "${base}" in
+              app-arm64-v8a-release.apk)  abi="arm64-v8a" ;;
+              app-armeabi-v7a-release.apk) abi="armeabi-v7a" ;;
+              app-x86_64-release.apk)     abi="x86_64" ;;
+              app-x86-release.apk)        abi="x86" ;;
+              app-universal-release.apk)  abi="universal" ;;
+              *) continue ;;
+            esac
+            cp "${f}" "release-out/Coda-Android-v${VN}-${abi}-signed.apk"
+          done
+          echo "--- release artifacts ---"
+          ls -lh release-out/
+
+      - name: Verify signatures and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          APKSIGNER="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          for f in release-out/*.apk; do
+            echo "==> $(basename "${f}")"
+            LOG="${RUNNER_TEMP}/$(basename "${f}").verify.log"
+            "${APKSIGNER}" verify --verbose --print-certs "${f}" > "${LOG}"
+            grep -E "Verifies|Signer #1" "${LOG}" | head -5 || true
+          done
+          echo "==> AAB signature entries"
+          unzip -l release-out/*.aab | grep -E "META-INF/.*\.(SF|RSA|EC|MF)" | head -5
+          (cd release-out && sha256sum * > SHA256SUMS.txt)
+          cat release-out/SHA256SUMS.txt
+
+      - name: Upload build artifacts (workflow archive)
+        uses: actions/upload-artifact@v4
+        with:
+          name: coda-android-${{ steps.ver.outputs.tag }}
+          path: release-out/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "Coda Android v${{ steps.ver.outputs.version_name }} (${{ steps.ver.outputs.tag }})"
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-out/*.apk
+            release-out/*.aab
+            release-out/SHA256SUMS.txt
+          body: |
+            ## Coda Android 车机版 · 自动构建产物
+
+            | 项 | 值 |
+            | --- | --- |
+            | 版本 | `${{ steps.ver.outputs.version_name }}`（versionCode `${{ steps.ver.outputs.version_code }}`） |
+            | 提交 | `${{ github.sha }}` |
+            | 签名来源 | `${{ steps.signing.outputs.source }}` |
+            | 证书 SHA-256 | `${{ env.CODA_CERT_SHA256 }}` |
+
+            ### 产物说明
+            - `*-universal-signed.apk`：全架构通用包，覆盖车机 / 平板 / 手机（单 APK 自适应三套版式）
+            - `*-arm64-v8a-signed.apk`：64 位 ARM（主流手机、新车机）
+            - `*-armeabi-v7a-signed.apk`：32 位 ARM（老车机）
+            - `*-x86_64-signed.apk`：64 位 x86（车机主机、模拟器）
+            - `*-x86-signed.apk`：32 位 x86（老车机、模拟器）
+            - `*-signed.aab`：Android App Bundle（应用商店分发）
+            - `SHA256SUMS.txt`：全部产物校验和
+
+            > 本应用开箱为「干净宿主 + UI」，插件（`.codaplugin`）与 LX 音乐源需在应用内自行安装。
