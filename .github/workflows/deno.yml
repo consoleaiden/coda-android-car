@@ -45,12 +45,29 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK 36
         run: |
-          yes | sdkmanager "platforms;${ANDROID_PLATFORM}" "build-tools;${ANDROID_BUILD_TOOLS}"
+          set -eu
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME
+          echo "ANDROID_HOME=${ANDROID_HOME} ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-}"
+
+          SDKMANAGER=""
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          else
+            for c in "${ANDROID_HOME}"/cmdline-tools/*/bin/sdkmanager \
+                     "${ANDROID_HOME}"/cmdline-tools/latest/bin/sdkmanager \
+                     "${ANDROID_HOME}"/tools/bin/sdkmanager; do
+              if [ -x "${c}" ]; then SDKMANAGER="${c}"; break; fi
+            done
+          fi
+          if [ -z "${SDKMANAGER}" ]; then
+            echo "::error::未找到 sdkmanager，请检查 runner 的 Android SDK 环境"
+            exit 1
+          fi
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          yes | "${SDKMANAGER}" "platforms;${ANDROID_PLATFORM}" "build-tools;${ANDROID_BUILD_TOOLS}"
 
       - name: Download Gradle 9.5.0
         run: |
@@ -165,6 +182,8 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("signing config injected")
           PY
+          # release buildType 引用了 proguard-rules.pro，仓库未入库时补一个空文件避免 AGP 报错
+          [ -f CodaAndroid/app/proguard-rules.pro ] || : > CodaAndroid/app/proguard-rules.pro
           grep -n "signingConfig" CodaAndroid/app/build.gradle.kts
 
       - name: Build universal signed APK and signed AAB
@@ -182,6 +201,8 @@ jobs:
           ls -lh release-out/
 
       - name: Inject ABI splits (CI only) and build multi-ABI APKs
+        id: abi
+        continue-on-error: true
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -226,9 +247,15 @@ jobs:
           echo "--- release artifacts ---"
           ls -lh release-out/
 
+      - name: Report ABI build status
+        if: ${{ steps.abi.outcome == 'failure' }}
+        run: |
+          echo "::warning::多 ABI 分包构建失败；已降级为仅发布 universal 通用包与签名 AAB，请检查 AGP splits DSL 兼容性或构建日志。"
+
       - name: Verify signatures and generate SHA256SUMS
         run: |
           set -euo pipefail
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           APKSIGNER="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
           for f in release-out/*.apk; do
             echo "==> $(basename "${f}")"
